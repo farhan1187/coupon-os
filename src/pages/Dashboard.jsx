@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { 
   Ticket, 
@@ -23,7 +23,7 @@ import { dubaiDateStr as toDubaiDateStr, dubaiMonthKey, formatDubaiTime } from '
 // the shared helpers in ../utils/dateUtils.
 
 export const Dashboard = ({ setActivePage }) => {
-  const { db, stockCounts, currentUser, selectedSiteId, getSalesAnalyticsData, getSalesDaily } = useApp();
+  const { db, stockCounts, currentUser, selectedSiteId, getSalesAnalyticsData, getSalesDaily, liveTick } = useApp();
 
   // ── Determine which sites this user can access ────────────────────────────
   // Only Admin is truly global. Every other role (Owner, Manager, Super Owner,
@@ -41,7 +41,15 @@ export const Dashboard = ({ setActivePage }) => {
   // todayRows = today's individual sales (for the "today" lists).
   const [salesData, setSalesData] = useState([]);
   const [todayRows, setTodayRows] = useState([]);
+  // loadingSales: true only until the FIRST data arrives (big spinner once).
+  // switching:   another site was picked and its numbers are not loaded yet —
+  //              the dashboard stays on screen, dimmed, with a thin bar on top.
   const [loadingSales, setLoadingSales] = useState(true);
+  const [switching, setSwitching] = useState(false);
+  // Per-site memory: going back to a site you just viewed is instant; fresh
+  // numbers are fetched quietly in the background.
+  const cacheRef = useRef(new Map());
+  const shownKeyRef = useRef(null);
   const countOf = (rows) => rows.reduce((n, c) => n + (c.count || 1), 0);
 
   useEffect(() => {
@@ -49,7 +57,7 @@ export const Dashboard = ({ setActivePage }) => {
     let active = true;
 
     const fetchAnalytics = async () => {
-      setLoadingSales(true);
+      let key = null;
       try {
         let siteIds = null;
         if (currentUser.role === 'Admin') {
@@ -67,20 +75,45 @@ export const Dashboard = ({ setActivePage }) => {
         // via fetchAllRows caused sequential pagination (1000 rows per HTTP
         // round-trip to Supabase) making the dashboard visibly slow.
         // Full historical data is still available on the Sales Analytics page.
+        const todayStr = toDubaiDateStr(new Date());
+        key = JSON.stringify([currentUser.id, siteIds, todayStr]);
+        const cached = cacheRef.current.get(key);
+        if (cached) {
+          setSalesData(cached.daily);
+          setTodayRows(cached.today);
+          shownKeyRef.current = key;
+          setLoadingSales(false);
+          setSwitching(false);
+        } else if (shownKeyRef.current !== null && shownKeyRef.current !== key) {
+          setSwitching(true);
+        }
+
         const thirteenMonthsAgo = new Date();
         thirteenMonthsAgo.setMonth(thirteenMonthsAgo.getMonth() - 13);
         const [daily, today] = await Promise.all([
           getSalesDaily({ siteIds, dateFrom: thirteenMonthsAgo.toISOString() }),
           getSalesAnalyticsData({ siteIds, dateFrom: `${toDubaiDateStr(new Date())}T00:00:00+04:00` }),
         ]);
+        cacheRef.current.set(key, { daily, today });
+        if (cacheRef.current.size > 12) cacheRef.current.delete(cacheRef.current.keys().next().value);
         if (active) {
           setSalesData(daily);
           setTodayRows(today);
+          shownKeyRef.current = key;
         }
       } catch (e) {
         console.error('Failed to load sales analytics data:', e);
+        // Never leave another site's numbers on screen under this site's name
+        if (active && key && shownKeyRef.current !== key) {
+          setSalesData([]);
+          setTodayRows([]);
+          shownKeyRef.current = key;
+        }
       } finally {
-        if (active) setLoadingSales(false);
+        if (active) {
+          setLoadingSales(false);
+          setSwitching(false);
+        }
       }
     };
 
@@ -90,9 +123,10 @@ export const Dashboard = ({ setActivePage }) => {
   // whenever dbState changes (due to useMemo in AppContext), which would cause
   // this effect to spuriously re-fetch ALL sales after every sell/collection/
   // adjustment. Excluding it prevents that; the effect only re-fires on actual
-  // user-driven changes (login, site switch, site assignment changes).
+  // user-driven changes (login, site switch, site assignment changes) and on
+  // live updates (liveTick: a sale / stock / cash change at one of my sites).
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser, selectedSiteId, db.userSites]);
+  }, [currentUser, selectedSiteId, db.userSites, liveTick]);
 
   if (!currentUser) return null;
 
@@ -818,22 +852,32 @@ export const Dashboard = ({ setActivePage }) => {
   }
 
   // Switch dashboards based on active role
-  switch (currentUser.role) {
-    case 'Admin':
-      return renderAdminDashboard();
-    case 'Owner':
-      return renderOwnerDashboard();
-    case 'Super Owner':
-      return renderSuperOwnerDashboard();
-    case 'Manager':
-      return renderManagerDashboard();
-    case 'Super Staff':
-      return renderSuperStaffDashboard();
-    case 'Staff':
-      return renderStaffDashboard();
-    case 'Accountant':
-      return renderAccountantDashboard();
-    default:
-      return renderStaffDashboard();
-  }
+  const renderByRole = () => {
+    switch (currentUser.role) {
+      case 'Admin':       return renderAdminDashboard();
+      case 'Owner':       return renderOwnerDashboard();
+      case 'Super Owner': return renderSuperOwnerDashboard();
+      case 'Manager':     return renderManagerDashboard();
+      case 'Super Staff': return renderSuperStaffDashboard();
+      case 'Staff':       return renderStaffDashboard();
+      case 'Accountant':  return renderAccountantDashboard();
+      default:            return renderStaffDashboard();
+    }
+  };
+
+  return (
+    <div style={{ position: 'relative' }} aria-busy={switching}>
+      <style>{`
+        @keyframes dash-bar { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
+      `}</style>
+      {switching && (
+        <div style={{ position: 'sticky', top: 0, height: 3, overflow: 'hidden', zIndex: 5, borderRadius: 2, background: 'var(--blue-light)', marginBottom: '-3px' }}>
+          <div style={{ width: '40%', height: '100%', background: 'var(--brand-blue)', animation: 'dash-bar 0.9s ease-in-out infinite' }} />
+        </div>
+      )}
+      <div style={{ opacity: switching ? 0.5 : 1, transition: 'opacity 0.15s', pointerEvents: switching ? 'none' : 'auto' }}>
+        {renderByRole()}
+      </div>
+    </div>
+  );
 };

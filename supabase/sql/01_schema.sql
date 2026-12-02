@@ -302,6 +302,21 @@ language sql security definer set search_path = public, pg_temp as $$
   insert into audit_logs (user_id, action, details) values (p_user_id, p_action, p_details);
 $$;
 
+-- Live updates: a tiny "something changed" signal to every open screen
+-- (Supabase Realtime broadcast). It carries only the kind of change and the
+-- site id — never codes, names, phones or amounts. The app then re-loads the
+-- changed data through the secured functions. A failure here can never block
+-- a sale (errors are swallowed).
+create or replace function app_notify(p_type text, p_site_id text default null) returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  perform realtime.send(
+    jsonb_build_object('type', p_type, 'site_id', p_site_id),
+    'change', 'couponos-live', false);
+exception when others then
+  null;
+end $$;
+
 create or replace function app_new_id(p_prefix text) returns text
 language sql volatile as $$
   select p_prefix || replace(gen_random_uuid()::text, '-', '')
@@ -651,6 +666,8 @@ begin
   v_alert := case when v_remaining = 0 then 'zero'
                   when v_remaining = v_threshold - 1 then 'low' end;
 
+  perform app_notify('sale', p_site_id);
+
   return json_build_object(
     'coupon_id', v_coupon.id, 'coupon_code', v_coupon.code, 'sale_price', v_price,
     'transaction_id', v_tx, 'is_free', p_is_free, 'sold_at', v_now, 'duplicate_request', false,
@@ -790,6 +807,7 @@ begin
     'Collected ' || p_amount || ' AED from ' || v_label || ' ' || t.name || ' (' || t.id || ')'
     || case when v_dual then ' (sales: ' || v_sales || ' + collected: ' || v_coll || ')' else '' end);
 
+  perform app_notify('cash', p_site_id);
   return json_build_object('transaction_id', v_first_tx, 'duplicate_request', false);
 end $$;
 
@@ -824,6 +842,7 @@ begin
           coalesce(nullif(trim(p_remarks), ''), 'Adjustment of ' || p_amount || ' AED'), u.id);
 
   perform app_log(u.id, 'WALLET_ADJUSTMENT', 'Adjusted wallet ' || p_wallet_id || ' by ' || p_amount || ' AED');
+  perform app_notify('cash', null);
   return json_build_object('transaction_id', v_tx);
 end $$;
 
@@ -864,6 +883,7 @@ begin
           'REVERSAL of ' || o.id || '. Reason: ' || coalesce(nullif(trim(p_reason), ''), 'Correction'), u.id);
 
   perform app_log(u.id, 'TRANSACTION_REVERSAL', 'Reversed ' || o.id || '. Reason: ' || coalesce(p_reason, ''));
+  perform app_notify('cash', o.site_id);
   return json_build_object('transaction_id', v_tx);
 end $$;
 
@@ -944,6 +964,7 @@ begin
 
   perform app_log(u.id, 'CSV_IMPORT', 'Imported ' || v_count || ' coupons into ' || v_site.name
                   || '. Errors: ' || json_array_length(v_errors));
+  if v_count > 0 then perform app_notify('stock', p_site_id); end if;
   return json_build_object('success', true, 'count', v_count, 'errors', v_errors);
 end $$;
 
@@ -956,6 +977,7 @@ begin
   get diagnostics v_deleted = row_count;
   perform app_log(u.id, 'BULK_COUPON_DELETION', 'Deleted ' || v_deleted || ' coupons'
                   || case when v_sold > 0 then ' (' || v_sold || ' sold coupons kept)' else '' end);
+  if v_deleted > 0 then perform app_notify('stock', null); end if;
   return json_build_object('count', v_deleted, 'skipped_sold', v_sold);
 end $$;
 
@@ -971,6 +993,7 @@ begin
   v_id := 'site-' || regexp_replace(lower(trim(p_name)), '\s+', '-', 'g') || '-' || (extract(epoch from now()) * 1000)::bigint;
   insert into sites (id, name, location, status) values (v_id, trim(p_name), coalesce(trim(p_location), ''), 'Active');
   perform app_log(u.id, 'SITE_CREATION', 'Created site ' || trim(p_name));
+  perform app_notify('setup', null);
   return json_build_object('id', v_id);
 end $$;
 
@@ -985,6 +1008,7 @@ begin
   end if;
   delete from sites where id = p_site_id;
   perform app_log(u.id, 'SITE_DELETION', 'Deleted site: ' || v_name);
+  perform app_notify('setup', null);
 end $$;
 
 create or replace function api_update_site_sms(p_site_id text, p_enabled boolean) returns void
@@ -994,6 +1018,7 @@ begin
   update sites set sms_enabled = p_enabled where id = p_site_id;
   if not found then raise exception 'Site not found.'; end if;
   perform app_log(u.id, 'SITE_SMS_TOGGLE', 'SMS ' || case when p_enabled then 'enabled' else 'disabled' end || ' for site ' || p_site_id);
+  perform app_notify('setup', null);
 end $$;
 
 create or replace function api_update_site_subscription(p_site_id text, p_expiry timestamptz) returns void
@@ -1005,6 +1030,7 @@ begin
   perform app_log(u.id, 'SITE_SUBSCRIPTION_UPDATE',
     case when p_expiry is null then 'Cleared subscription expiry for ' || v_name || ' (lifetime access)'
          else 'Set subscription for ' || v_name || ' to renew/expire on ' || to_char(p_expiry, 'DD Mon YYYY HH24:MI') end);
+  perform app_notify('setup', null);
 end $$;
 
 create or replace function api_add_profile(
@@ -1021,6 +1047,7 @@ begin
   values (v_id, trim(p_name), coalesce(p_validity_days, 0), coalesce(p_price, 0), coalesce(p_sale_price, 0),
           coalesce(p_cost_price, 0), p_description, 'Active');
   perform app_log(u.id, 'PROFILE_CREATION', 'Created profile ' || trim(p_name));
+  perform app_notify('setup', null);
   return json_build_object('id', v_id);
 end $$;
 
@@ -1035,6 +1062,7 @@ begin
   end if;
   delete from coupon_profiles where id = p_profile_id;
   perform app_log(u.id, 'PROFILE_DELETION', 'Deleted profile: ' || v_name);
+  perform app_notify('setup', null);
 end $$;
 
 create or replace function api_set_site_price(p_site_id text, p_profile_id text, p_sale_price numeric, p_cost_price numeric)
@@ -1053,6 +1081,7 @@ begin
   perform app_log(u.id, case when p_sale_price is null then 'PROFILE_ASSIGNED' else 'UPDATE_SITE_PRICE' end,
     case when p_sale_price is null then 'Assigned profile ' || p.name || ' to site ' || p_site_id
          else 'Updated price for profile ' || p.name || ' at site ' || p_site_id || ' to ' || p_sale_price || ' AED' end);
+  perform app_notify('setup', null);
 end $$;
 
 create or replace function api_unassign_profile(p_site_id text, p_profile_id text) returns void
@@ -1061,6 +1090,7 @@ declare u users := app_require(array['Admin']);
 begin
   delete from site_prices where site_id = p_site_id and profile_id = p_profile_id;
   perform app_log(u.id, 'PROFILE_UNASSIGNED', 'Unassigned profile ' || p_profile_id || ' from site ' || p_site_id);
+  perform app_notify('setup', null);
 end $$;
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -1096,6 +1126,7 @@ begin
   on conflict do nothing;
 
   perform app_log(u.id, 'USER_CREATION', 'Created user ' || v_uname || ' (' || p_role || ')');
+  perform app_notify('setup', null);
   return json_build_object('id', v_id);
 end $$;
 
@@ -1124,6 +1155,7 @@ begin
     update users set is_active = false where id = t.id;
     delete from user_sites where user_id = t.id;
     perform app_log(u.id, 'USER_DELETION', 'Disabled user (has history): ' || t.username);
+    perform app_notify('setup', null);
     return json_build_object('deleted', false, 'disabled', true);
   end if;
 
@@ -1131,6 +1163,7 @@ begin
     and not exists (select 1 from transactions x where x.from_wallet_id = wallets.id or x.to_wallet_id = wallets.id);
   delete from users where id = t.id;
   perform app_log(u.id, 'USER_DELETION', 'Deleted user: ' || t.username);
+  perform app_notify('setup', null);
   return json_build_object('deleted', true, 'disabled', false);
 end $$;
 
@@ -1152,6 +1185,7 @@ declare u users := app_require(array['Admin']);
 begin
   insert into user_sites (user_id, site_id) values (p_user_id, p_site_id);
   perform app_log(u.id, 'USER_LINK', 'Linked user ' || p_user_id || ' to site ' || p_site_id);
+  perform app_notify('setup', null);
 exception when unique_violation then
   raise exception 'User already linked to this site.';
 end $$;
@@ -1162,6 +1196,7 @@ declare u users := app_require(array['Admin']);
 begin
   delete from user_sites where user_id = p_user_id and site_id = p_site_id;
   perform app_log(u.id, 'USER_UNLINK', 'Unlinked user ' || p_user_id || ' from site ' || p_site_id);
+  perform app_notify('setup', null);
 end $$;
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -1187,6 +1222,7 @@ begin
     msegat_sender_name            = coalesce(p ->> 'msegatSenderName', msegat_sender_name)
   where id = (select min(id) from settings);
   perform app_log(u.id, 'SETTINGS_CHANGE', 'Updated system configuration');
+  perform app_notify('setup', null);
 end $$;
 
 -- Wipes ALL business data. Keeps the Admin who runs it (and u-sysadmin).
@@ -1213,6 +1249,7 @@ begin
     ('w-' || u.id, u.id, 'USER', 0)
   on conflict (id) do nothing;
   perform app_log(u.id, 'DATABASE_RESET', 'Database reset');
+  perform app_notify('setup', null);
 end $$;
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -1287,6 +1324,12 @@ grant execute on function
   api_link_user_site(text, text), api_unlink_user_site(text, text),
   api_update_settings(jsonb), api_reset_database()
   to anon, authenticated;
+
+-- app_notify stays private; only the server-side Edge Function may call it
+do $$ begin
+  grant execute on function app_notify(text, text) to service_role;
+exception when undefined_object then null;  -- role exists only on Supabase
+end $$;
 
 -- Stop new tables/functions from being auto-exposed to the anon key
 alter default privileges in schema public revoke all on tables    from anon, authenticated;

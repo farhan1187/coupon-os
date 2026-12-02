@@ -20,7 +20,7 @@ import { newRequestId } from '../utils/requestId';
 
 
 export const Sales = () => {
-  const { db, stockCounts, currentUser, selectedSiteId, sellCoupon, showToast, isSiteActive, getCouponsPage } = useApp();
+  const { db, stockCounts, currentUser, selectedSiteId, sellCoupon, showToast, isSiteActive, getCouponsPage, liveTick } = useApp();
 
   // POS state
   const [selectedProfileId, setSelectedProfileId] = useState('all');
@@ -206,7 +206,7 @@ export const Sales = () => {
 
     fetchRecentSales();
     return () => { active = false; };
-  }, [role, selectedSiteId, logSearch, pendingSale, currentUser, db.userSites, showLog, getCouponsPage]);
+  }, [role, selectedSiteId, logSearch, pendingSale, currentUser, db.userSites, showLog, getCouponsPage, liveTick]);
 
   if (!currentUser) return null;
 

@@ -26,7 +26,8 @@ export const Coupons = () => {
     isSiteActive,
     showToast,
     getCouponHistory,
-    getCouponsPage
+    getCouponsPage,
+    liveTick
   } = useApp();
 
   // Search & Filter state
@@ -125,7 +126,7 @@ export const Coupons = () => {
 
     fetchCoupons();
     return () => { active = false; };
-  }, [isAdmin, selectedSiteId, profileFilter, statusFilter, localSearch, currentPage, getCouponsPage, showToast]);
+  }, [isAdmin, selectedSiteId, profileFilter, statusFilter, localSearch, currentPage, getCouponsPage, showToast, stockCounts, liveTick]);
 
   if (!currentUser) return null;
 

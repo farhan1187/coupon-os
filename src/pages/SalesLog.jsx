@@ -30,7 +30,7 @@ const DUBAI_OFFSET = '+04:00';
 const todayStr = () => toDubaiDateStr(new Date());
 
 export const SalesLog = () => {
-  const { db, currentUser, getCouponsPage, getCouponsSummary } = useApp();
+  const { db, currentUser, getCouponsPage, getCouponsSummary, liveTick } = useApp();
 
   const [search,        setSearch]        = useState('');
   const [filterSiteId,  setFilterSiteId]  = useState('all');
@@ -137,7 +137,7 @@ export const SalesLog = () => {
 
     run();
     return () => { cancelled = true; };
-  }, [buildFilters, currentPage, currentUser, getCouponsPage, getCouponsSummary]);
+  }, [buildFilters, currentPage, currentUser, getCouponsPage, getCouponsSummary, liveTick]);
 
   // Reset to page 1 whenever filters change (not when only the page changes)
   useEffect(() => { setCurrentPage(1); }, [filterSiteId, filterProfile, filterSeller, dateFrom, dateTo, search]);
@@ -165,6 +165,9 @@ export const SalesLog = () => {
     }
     return result;
   }, [totalPages, currentPage]);
+
+  // (kept above the early return: hooks must run in the same order every render)
+  const [exporting, setExporting] = useState(false);
 
   if (!currentUser) return null;
 
@@ -213,7 +216,6 @@ export const SalesLog = () => {
   // of 1000 (PostgREST's per-request cap), instead of requiring every row to
   // already be sitting in memory. Only used for exports; the on-screen table
   // still only ever holds one page at a time.
-  const [exporting, setExporting] = useState(false);
   const handleExportCSV = async () => {
     if (totalCount === 0) return;
     setExporting(true);

@@ -1,4 +1,4 @@
-﻿import { useState, useEffect } from 'react';
+﻿import { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { BarChart2, Calendar, Download, Printer, Filter, Loader2 } from 'lucide-react';
 import { dubaiDateStr as toDateStr, dubaiStartOfDay, dubaiEndOfDay, formatDubaiDateTime } from '../utils/dateUtils';
@@ -32,7 +32,7 @@ const isInRange = (isoStr, from, to) => {
  *   showTransactions — if false, hide the full transaction detail table (default true)
  */
 export const SalesAnalyticsPanel = ({ pendingSale = null, showTransactions = true }) => {
-  const { db, currentUser, showToast, selectedSiteId, setSelectedSiteId, getSalesAnalyticsData } = useApp();
+  const { db, currentUser, showToast, selectedSiteId, setSelectedSiteId, getSalesAnalyticsData, liveTick } = useApp();
 
   const [dateMode, setDateMode]     = useState('today');
   const [customFrom, setCustomFrom] = useState(todayStr());
@@ -40,6 +40,9 @@ export const SalesAnalyticsPanel = ({ pendingSale = null, showTransactions = tru
 
   const [salesData, setSalesData] = useState([]);
   const [loadingSales, setLoadingSales] = useState(true);
+  // Show the spinner only when the filters change — live updates and background
+  // refreshes swap the numbers in place without flashing the table.
+  const shownQueryRef = useRef(null);
 
   const role = currentUser?.role;
 
@@ -68,7 +71,8 @@ export const SalesAnalyticsPanel = ({ pendingSale = null, showTransactions = tru
     let active = true;
 
     const fetchAnalytics = async () => {
-      setLoadingSales(true);
+      const queryKey = JSON.stringify([currentUser.id, selectedSiteId, from, to]);
+      if (shownQueryRef.current !== queryKey) setLoadingSales(true);
       try {
         let siteIds = null;
         if (role === 'Admin') {
@@ -91,6 +95,7 @@ export const SalesAnalyticsPanel = ({ pendingSale = null, showTransactions = tru
         
         if (active) {
           setSalesData(res);
+          shownQueryRef.current = queryKey;
         }
       } catch (e) {
         console.error('Failed to fetch sales analytics data:', e);
@@ -101,7 +106,7 @@ export const SalesAnalyticsPanel = ({ pendingSale = null, showTransactions = tru
 
     fetchAnalytics();
     return () => { active = false; };
-  }, [currentUser, role, selectedSiteId, from, to, db.userSites, getSalesAnalyticsData]);
+  }, [currentUser, role, selectedSiteId, from, to, db.userSites, getSalesAnalyticsData, liveTick, pendingSale]);
 
   if (!currentUser) return null;
 

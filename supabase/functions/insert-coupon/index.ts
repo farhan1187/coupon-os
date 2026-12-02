@@ -149,6 +149,11 @@ Deno.serve(async (req: Request) => {
   }
 
   const inserted  = results.filter(r => r.status === "inserted").length;
+
+  // Live update: tell open screens that this site's stock changed
+  if (inserted > 0) {
+    await supabase.rpc("app_notify", { p_type: "stock", p_site_id: site.id });
+  }
   const failed    = results.filter(r => r.status === "failed").length;
   const duplicate = results.filter(r => r.status === "duplicate").length;
 

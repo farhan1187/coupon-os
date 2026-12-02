@@ -93,3 +93,17 @@ supabase functions deploy insert-coupon
 | Deleting a user with sales failed | User with history is disabled instead (history stays correct). Users holding cash cannot be deleted. |
 | Two reversals of one transaction possible | Only one, enforced by the database. |
 | Dashboard "sold" count always 0, manager month stats used only last 1000 coupons, fake "↑ 24%" | Fixed. |
+
+---
+
+## Update 03 — live updates (run once, after the steps above)
+
+SQL Editor → paste all of `supabase/sql/03_live_updates.sql` → **Run** ("Run without RLS" if asked).
+It does not change or delete data. It makes every action send a small "something changed"
+signal (type of change + site id only), so open screens refresh the changed numbers within ~1 second.
+
+Check in Supabase → **Project Settings → Realtime**: the setting that allows **only private
+channels** must stay **off** (default), otherwise the signals are not delivered.
+
+If live updates ever stop, nothing breaks: the app still loads fresh data on every page
+open, site change and when a tab comes back to the front.

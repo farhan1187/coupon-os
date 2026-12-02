@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import * as mockDb from '../db/mockDb';
-import { getSessionToken, setSessionToken } from '../db/supabase';
+import { supabase, getSessionToken, setSessionToken } from '../db/supabase';
 
 const AppContext = createContext();
 
@@ -26,10 +26,12 @@ export const AppProvider = ({ children }) => {
   const [unreadNotifications, setUnreadNotifications] = useState(true);
   const [toastMessage, setToastMessage] = useState(null);
 
-  const showToast = (message) => {
+  const toastTimer = useRef(null);
+  const showToast = useCallback((message) => {
     setToastMessage(message);
-    setTimeout(() => setToastMessage(null), 3000);
-  };
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToastMessage(null), 3000);
+  }, []);
 
   // ONE request for the app shell + one for stock counts (was 11+ requests)
   const refreshDbState = useCallback(async () => {
@@ -212,6 +214,93 @@ export const AppProvider = ({ children }) => {
     init();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── Live updates ──────────────────────────────────────────────────────────
+  // The database sends a tiny signal after every action ({type, site_id} only —
+  // see app_notify in the SQL). We collect signals for 0.8 s, then re-load ONLY
+  // what changed, through the secured functions:
+  //   sale  → stock counts + wallets      stock → stock counts
+  //   cash  → wallets + ledger + collections
+  //   setup → everything (sites, users, prices, settings…)
+  // `liveTick` goes up when sales/stock/cash at one of MY sites changed; pages
+  // that show their own lists (dashboard, sales log, POS log) re-fetch on it.
+  const [liveTick, setLiveTick] = useState(0);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const liveQueue = useRef({ types: new Set(), sites: new Set(), timer: null });
+  const dbRef = useRef(dbState);
+  const userRef = useRef(currentUser);
+  useEffect(() => { dbRef.current = dbState; }, [dbState]);
+  useEffect(() => { userRef.current = currentUser; }, [currentUser]);
+
+  const flushLive = useCallback(async () => {
+    const q = liveQueue.current;
+    const types = q.types;
+    const sites = q.sites;
+    q.types = new Set(); q.sites = new Set(); q.timer = null;
+    const user = userRef.current;
+    if (!user) return;
+
+    if (types.has('setup')) {
+      await refreshDbState();
+      setLiveTick(t => t + 1);
+      return;
+    }
+    const jobs = [];
+    if (types.has('sale') || types.has('stock')) jobs.push(_refreshStock());
+    if (types.has('sale') || types.has('cash')) jobs.push(_refreshWalletsAndCollections());
+    await Promise.all(jobs);
+
+    // Only make pages re-fetch when the change is at a site this user can see
+    const mySites = GLOBAL_ROLES.includes(user.role)
+      ? null
+      : new Set((dbRef.current.userSites || []).filter(us => us.userId === user.id).map(us => us.siteId));
+    const touchesMe = mySites === null || sites.has('*') || [...sites].some(id => mySites.has(id));
+    if (touchesMe) setLiveTick(t => t + 1);
+  }, [refreshDbState, _refreshStock, _refreshWalletsAndCollections]);
+
+  const queueLive = useCallback((payload) => {
+    const q = liveQueue.current;
+    q.types.add(payload?.type || 'setup');
+    q.sites.add(payload?.site_id || '*');
+    if (!q.timer) q.timer = setTimeout(flushLive, 800);
+  }, [flushLive]);
+
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    let wasDisconnected = false;
+    const channel = supabase
+      .channel('couponos-live', { config: { private: false, broadcast: { self: false } } })
+      .on('broadcast', { event: 'change' }, (msg) => queueLive(msg?.payload))
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setLiveConnected(true);
+          // Missed signals while offline → catch up once
+          if (wasDisconnected) queueLive({ type: 'setup' });
+          wasDisconnected = false;
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setLiveConnected(false);
+          wasDisconnected = true;
+        }
+      });
+
+    // Tab was in the background for a while (phone locked, other tab) → catch up
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt > 30000) queueLive({ type: 'sale', site_id: null });
+      hiddenAt = 0;
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      supabase.removeChannel(channel);
+      setLiveConnected(false);
+      const q = liveQueue.current;
+      if (q.timer) { clearTimeout(q.timer); q.timer = null; }
+      q.types.clear(); q.sites.clear();
+    };
+  }, [currentUser, queueLive]);
 
   // Theme
   useEffect(() => {
@@ -638,34 +727,28 @@ export const AppProvider = ({ children }) => {
     } catch (e) { showToast(`Error resetting database: ${e.message}`); throw e; }
   };
 
-  const getCouponHistory = async (couponId) => {
-    return await mockDb.getCouponHistory(couponId);
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getCouponHistory = useCallback((couponId) => mockDb.getCouponHistory(couponId), []);
 
   // ── Scalable coupon access ───────────────────────────────────────────────
   // Use these instead of `db.coupons` for any page that searches/filters/
   // paginates coupons. They ask Postgres to do the filtering and only ever
   // return one page of rows — safe even if the coupons table has millions
   // of rows, unlike db.coupons which is capped and fully loaded up front.
-  const getCouponsPage = async (opts) => {
-    return await mockDb.getCouponsPage(opts);
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getCouponsPage = useCallback((opts) => mockDb.getCouponsPage(opts), []);
 
-  const getCouponsSummary = async (opts) => {
-    return await mockDb.getCouponsSummary(opts);
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getCouponsSummary = useCallback((opts) => mockDb.getCouponsSummary(opts), []);
 
-  const getStockCounts = async () => {
-    return await mockDb.getStockCounts();
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getStockCounts = useCallback(() => mockDb.getStockCounts(), []);
 
-  const getSalesAnalyticsData = async (opts) => {
-    return await mockDb.getSalesAnalyticsData(opts);
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getSalesAnalyticsData = useCallback((opts) => mockDb.getSalesAnalyticsData(opts), []);
 
-  const getSalesDaily = async (opts) => {
-    return await mockDb.getSalesDaily(opts);
-  };
+  // Stable reference: pages only re-fetch when their own inputs or liveTick change
+  const getSalesDaily = useCallback((opts) => mockDb.getSalesDaily(opts), []);
 
   // Memoized so consumers only re-render when a value they actually use
   // changes, instead of on every render of AppProvider (e.g. a toast firing
@@ -685,11 +768,12 @@ export const AppProvider = ({ children }) => {
     deleteUser, unlinkUserFromSite, linkUserToSite, deleteSite, deleteCoupon,
     deleteCouponProfile, bulkDeleteCoupons, getCouponHistory,
     getCouponsPage, getCouponsSummary, getStockCounts, getSalesAnalyticsData, getSalesDaily, resetUserPassword,
-    walletAdjustment, updateSettings, updateSiteSmsEnabled, updateSiteSubscription, isSiteActive, resetDatabase
+    walletAdjustment, updateSettings, updateSiteSmsEnabled, updateSiteSubscription, isSiteActive, resetDatabase,
+    liveTick, liveConnected,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [
     dbState, stockCounts, currentUser, loading, selectedSiteId, searchQuery, theme,
-    notifications, unreadNotifications, toastMessage,
+    notifications, unreadNotifications, toastMessage, liveTick, liveConnected,
   ]);
 
   return (
